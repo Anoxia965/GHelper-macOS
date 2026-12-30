@@ -13,6 +13,8 @@ import SwiftUI
 extension Notification.Name {
     /// AppModel 切回纯菜单栏模式时发，让 AppDelegate 让出前台
     static let ghelperResignFront = Notification.Name("cn.anoxia.GHelper.resignFront")
+    /// 跨进程通知：另一个实例被拉起时，让已运行实例自行判断是否露面
+    static let ghelperActivationCheck = Notification.Name("cn.anoxia.GHelper.activationCheck")
 }
 
 @MainActor
@@ -21,15 +23,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let popover = NSPopover()
     private var titleTimer: Timer?
+    private var frontGuardTimer: Timer?
     private var mainWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // 单实例保护：避免手动双击 App 或多次拉起导致菜单栏出现两个图标
+        // 单实例保护：避免手动双击 App 或多次拉起导致菜单栏出现两个图标。
+        // ⚠️ 不能无条件 activate() 旧实例：LaunchAgent / 重复拉起时旧实例通常是
+        // 无窗口的纯菜单栏状态，强行激活会让它成为 frontmost 并吞掉用户键盘输入。
+        // 改为发跨进程通知，由旧实例自己判断是否已有可见窗口需要激活。
         let bid = Bundle.main.bundleIdentifier ?? "cn.anoxia.GHelper"
         let others = NSRunningApplication.runningApplications(withBundleIdentifier: bid)
             .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
         if !others.isEmpty {
-            others.first?.activate()
+            DistributedNotificationCenter.default().post(
+                name: .ghelperActivationCheck, object: nil)
             NSApp.terminate(nil)
             return
         }
@@ -44,6 +51,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self,
             selector: #selector(resignFrontOnNotification),
             name: .ghelperResignFront,
+            object: nil
+        )
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(activateIfNeededOnNotification),
+            name: .ghelperActivationCheck,
             object: nil
         )
 
@@ -78,6 +91,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self else { return }
             Task { @MainActor in
                 self.updateTitle(model.menuBarTitle)
+            }
+        }
+
+        // 前台守卫：任何路径（菜单栏浮层关闭、系统事件、重复实例）若让无窗口的
+        // App 残留为 frontmost，1 秒内主动让出，避免吞掉用户键盘输入。
+        frontGuardTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            Task { @MainActor in
+                if NSApp.isActive && !self.popover.isShown {
+                    self.resignFrontIfNoVisibleWindow()
+                }
             }
         }
 
@@ -156,6 +180,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Task { @MainActor in self.resignFrontIfNoVisibleWindow() }
     }
 
+    /// 另一个实例被拉起时收到：只有已有可见窗口才激活，纯菜单栏状态保持静默。
+    @objc private func activateIfNeededOnNotification() {
+        Task { @MainActor in
+            let hasVisibleWindow = NSApp.windows.contains { $0.isVisible && !$0.isMiniaturized }
+            if hasVisibleWindow {
+                NSApp.activate(ignoringOtherApps: true)
+            } else {
+                self.resignFrontIfNoVisibleWindow()
+            }
+        }
+    }
+
     /// 点 Dock 图标 / 重新打开时显示窗口
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if flag { return true }
@@ -165,5 +201,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         titleTimer?.invalidate()
+        frontGuardTimer?.invalidate()
+        DistributedNotificationCenter.default().removeObserver(self)
     }
 }
